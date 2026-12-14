@@ -4,6 +4,7 @@ import io.github.agrevster.pocketbaseKotlin.PocketbaseClient
 import io.github.agrevster.pocketbaseKotlin.PocketbaseException
 import io.github.agrevster.pocketbaseKotlin.services.utils.BaseService
 import io.github.agrevster.pocketbaseKotlin.toJsonPrimitive
+import io.ktor.client.plugins.*
 import io.ktor.client.plugins.sse.*
 import io.ktor.client.request.*
 import io.ktor.http.*
@@ -60,6 +61,12 @@ public class RealtimeService(client: PocketbaseClient) : BaseService(client) {
 
     public var clientId: String? = null
     	private set
+
+    /**
+     * Receives what the connection loop has to report: a lost connection, an
+     * event it could not read. Set it before [connect]; the default prints.
+     */
+    public var log: (String) -> Unit = { println(it) }
     private var connected: Boolean = false
     private var connection = MutableSharedFlow<MessageData>(extraBufferCapacity = 64)
     private val subscriptions: MutableSet<String> = mutableSetOf()
@@ -96,36 +103,49 @@ public class RealtimeService(client: PocketbaseClient) : BaseService(client) {
                 val maxReconnectDelay = 30_000L
                 while (isActive) {
                     try {
-                        client.httpClient.sse(path = "/api/realtime") {
+                        client.httpClient.sse(path = "/api/realtime", request = {
+                            // The stream stays open and can be silent for minutes.
+                            timeout {
+                                requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+                                socketTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+                            }
+                        }) {
                             // Connection succeeded — reset backoff
                             reconnectDelay = 1000L
                             incoming.collect { event ->
-                                if (clientId == null || event.id != clientId) {
+                                // PocketBase opens every stream with PB_CONNECT. Only that
+                                // is a CONNECT: a listener re-reads everything on one.
+                                if (event.event == "PB_CONNECT") {
                                     clientId = event.id
                                     sendSubscribeRequest()
+                                    connection.emit(MessageData(RealtimeActionType.CONNECT, null))
+                                    return@collect
                                 }
-                                //If there is data emit it, else, assume it is a new connection attempt
-                                try {
+                                val message = try {
                                     val jsonData = unknownKeysJson.decodeFromString<JsonObject>(event.data!!)
-                                    connection.emit(
-                                        MessageData(
-                                            RealtimeActionType.valueOf(
-                                                jsonData["action"].toString().removeSurrounding("\"").uppercase()
-                                            ), jsonData["record"]
-                                        )
+                                    MessageData(
+                                        RealtimeActionType.valueOf(
+                                            jsonData["action"].toString().removeSurrounding("\"").uppercase()
+                                        ), jsonData["record"]
                                     )
                                 } catch (e: Exception) {
-                                    connection.emit(MessageData(RealtimeActionType.CONNECT, null))
+                                    log("PocketBase SSE event ${event.event} could not be read: ${e.message}")
+                                    return@collect
                                 }
+                                connection.emit(message)
                             }
                         }
-                    } catch (_: CancellationException) {
-                        throw CancellationException()
+                        // PocketBase ended the stream, as it does when it shuts down.
+                        clientId = null
+                        log("PocketBase SSE stream ended. Reconnecting in ${reconnectDelay}ms...")
+                        delay(reconnectDelay)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         // Connection failed or dropped — invalidate clientId so
                         // subscriptions are re-sent after the next successful connect.
                         clientId = null
-                        println("PocketBase SSE connection lost: ${e.message}. Reconnecting in ${reconnectDelay}ms...")
+                        log("PocketBase SSE connection lost: ${e.message}. Reconnecting in ${reconnectDelay}ms...")
                         delay(reconnectDelay)
                         reconnectDelay = (reconnectDelay * 2).coerceAtMost(maxReconnectDelay)
                     }

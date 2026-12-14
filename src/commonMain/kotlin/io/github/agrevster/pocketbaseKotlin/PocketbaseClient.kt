@@ -97,7 +97,12 @@ public class PocketbaseClient(baseUrl: URLBuilder.() -> Unit, lang: String = "en
         install(ContentNegotiation) {
             json(json)
         }
-        install(HttpTimeout)
+        // A server that accepts the connection and never answers must not
+        // hold a caller forever. The realtime stream lifts both for itself.
+        install(HttpTimeout) {
+            connectTimeoutMillis = 10_000
+            requestTimeoutMillis = 30_000
+        }
         install(SSE)
         defaultRequest {
             url(baseUrl)
